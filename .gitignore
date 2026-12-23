@@ -1,0 +1,26 @@
+# Local credentials, state, sessions and diagnostics
+.env*
+*.bin
+*.retry
+*.toml
+auth.json
+settings.json
+*.jsonl
+*.log
+*.lnk
+*.tmp
+*.pdb
+*.key
+*.pem
+*.pfx
+.codex/
+work/
+# Rebuild locally; distribute portable binaries only through Releases
+*.exe
+*.dll
+*.zip
+bin/
+obj/
+dist/
+.vs/
+.vscode/

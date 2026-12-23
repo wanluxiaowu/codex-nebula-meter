@@ -1,0 +1,17 @@
+{
+  "name": "nebula-meter",
+  "version": "1.1.1",
+  "description": "在 Windows 的 Codex 窗口旁查看 APINebula 账户余额及所选对话的费用。",
+  "author": { "name": "wanluxiaowu" },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Nebula Meter",
+    "shortDescription": "查看星云余额与 Codex 会话费用",
+    "longDescription": "启动 Windows 余额悬浮窗、检查运行状态，或按需设置随 Codex 启动。账单与本地用量事件匹配，估算费用单独标记。",
+    "category": "Productivity",
+    "defaultPrompt": ["打开星云余额悬浮窗", "检查 Nebula Meter 的运行状态", "让余额悬浮窗随 Codex 启动"],
+    "brandColor": "#04765C",
+    "logo": "./assets/icon.png",
+    "screenshots": ["./assets/detail.png", "./assets/capsule.png"]
+  }
+}
