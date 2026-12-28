@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 class Tests {
- static void Check(bool ok,string name){if(!ok)throw new Exception(name);Console.WriteLine("PASS " +name);}
+ static void Check(bool ok,string name){if(!ok){Console.Error.WriteLine("FAIL "+name);throw new Exception(name);}Console.WriteLine("PASS " +name);}
  static void Regression(){
   var timed=new Channel();var start=DateTime.UtcNow;
   timed.Fail(new System.Net.WebException("test",System.Net.WebExceptionStatus.Timeout),start);
@@ -59,7 +59,64 @@ class Tests {
   failed.Refresh("demo",true,false,null);
   Check(failed.Status.Contains("连接失败") && !failed.Status.Contains("令牌"),"connection failure is not a credential failure");
  }
+ static void Schedule(){
+  int logs=0,accounts=0;
+  var api=new Api();api.ReadToken=()=>"synthetic-token-1234";
+  long quota=500000;
+  api.Request=(path,key,id)=>{
+   if(path=="/api/log/token"){logs++;return Json.Parse(@"{""data"":[{""type"":2,""quota"":12,""user_id"":5}]}");}
+   accounts++;return Json.Parse("{\"data\":{\"id\":5,\"quota\":"+quota+"}}");
+  };
+  api.Refresh("demo",false,true,null);
+  var start=DateTime.UtcNow;
+  Check(!api.Account.Due(start.AddSeconds(45),false) && api.Account.Due(start.AddSeconds(61),false),"account poll once per minute");
+  Check(!api.Log.Due(start.AddSeconds(299),false) && api.Log.Due(start.AddSeconds(301),false),"bill poll at most once per five minutes");
+  api.Log=new Channel();api.Account=new Channel();api.Refresh("demo",false,true,null);
+  Check(accounts==2 && logs==1 && !api.Due(),"no bill request while idle, even when account is due");
+  quota--;api.Account=new Channel();api.Refresh("demo",false,true,null);
+  Check(api.Due(),"account decrease signals activity even for a pinned thread");
+  api.Refresh("demo",false,true,null);Check(logs==2 && !api.Due(),"consume activity only once");
+  api.Log=new Channel();api.Observe(DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeSeconds());
+  Check(!api.Due(),"switching to old history does not cause a poll");
+  api.Observe(DateTimeOffset.UtcNow.ToUnixTimeSeconds());Check(api.Due(),"recent local tokens wake dormant billing");
+  var copy=api.Copy();copy.Refresh("demo",false,true,null);
+  Check(logs==3 && !copy.Due() && api.Due(),"new activity survives copying without mutating UI snapshot");
+  var usage=new Api();int reads=0;long used=10;
+  usage.Request=(path,key,id)=>{if(path=="/api/log/token"){reads++;return Json.Parse(@"{""data"":[]}");}return Json.Parse("{\"data\":{\"total_used\":"+used+"}}");};
+  usage.Refresh("demo",false,false,null);usage.Log=new Channel();usage.Usage=new Channel();used++;
+  usage.Refresh("demo",false,false,null);Check(reads==1 && usage.Due(),"usage increase wakes billing without account authorization");
+  var throttled=new Api();int attempts=0;
+  throttled.Request=(path,key,id)=>{if(path=="/api/log/token"){attempts++;throw new HttpFailure(429,"1200");}return Json.Parse(@"{""data"":{""total_used"":1}}");};
+  throttled.Refresh("demo",false,false,null);throttled.Refresh("demo",true,false,null);
+  Check(attempts==1 && throttled.Status.Contains("账单同步冷却中") && !throttled.Status.Contains("429"),"bill cooldown instead of raw HTTP warning; refresh stays blocked");
+  var gate=new Channel();gate.Fail(new HttpFailure(429,"1200"),start);
+  Check(gate.Countdown(start.AddSeconds(1))=="19:59" && gate.Countdown(start.AddSeconds(1200))=="","countdown expires at the server deadline");
+  gate.Success(start.AddMinutes(20),300,true);
+  Check(!gate.Due(start.AddMinutes(29),false) && gate.Due(start.AddMinutes(30),false),"first recovery slows the next bill poll to ten minutes");
+  gate.Success(start.AddMinutes(30),300,true);
+  Check(gate.Due(start.AddMinutes(35),false),"clean bill polls restore normal schedule");
+  var repeat=new Channel();repeat.Fail(new HttpFailure(429,"1200"),start,300);
+  repeat.Fail(new HttpFailure(429,"1200"),start.AddMinutes(20),300);
+  repeat.Success(start.AddMinutes(40),300,true);
+  Check(!repeat.Due(start.AddMinutes(59),false) && repeat.Due(start.AddMinutes(60),false),"repeated rate limits extend recovery to twenty minutes");
+  var fallback=new Channel();fallback.Fail(new HttpFailure(429,null),start,300);
+  Check(!fallback.Due(start.AddSeconds(299),true),"bill 429 without header does not speed up polling");
+  fallback.Fail(new HttpFailure(429,null),start.AddMinutes(5),300);
+  Check(!fallback.Due(start.AddMinutes(14),true),"repeated missing headers extend cooldown too");
+  var restored=new Api();restored.Log.Fail(new HttpFailure(429,"1200"),start);
+  restored.AccountMode=true;restored.CachedLog=restored.CachedBalance=true;restored.BalanceNow=11m;
+  int sends=0;restored.Request=(path,key,id)=>{sends++;throw new Exception();};
+  restored.Refresh("demo",false,true,null);restored.Refresh("demo",true,true,null);
+  Check(sends==0 && restored.BalanceNow==11m && restored.Status.Contains("冷却中"),"cold start respects billing cooldown and keeps cached balance without trusting identity");
+  var delayed=new Api();delayed.Usage.Success(start,120);int retries=0;
+  delayed.Request=(path,key,id)=>{retries++;if(retries==1)throw new HttpFailure(429,"1200");return Json.Parse(@"{""data"":[]}");};
+  delayed.Refresh("demo",false,false,null);
+  delayed.Log=new Channel(); // simulate the deadline passing, with no new local events
+  delayed.Refresh("demo",false,false,null);
+  Check(retries==2 && delayed.Ok && !delayed.Due(),"failed requests remain pending until successful retry");
+ }
  static void Main(){
+  Schedule();
   Regression();
   Check(Api.ValidToken("abcdefghij-1234") && !Api.ValidToken("sk-abcdefghijklm") && !Api.ValidToken("abcdefghij 1234") && !Api.ValidToken("abcdefghij1234\n") && !Api.ValidToken("abcdefghij1234\u200b"),"reject malformed header values before transport");
   var now=new DateTime(2026,12,23,8,0,0,DateTimeKind.Utc);

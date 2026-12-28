@@ -19,21 +19,21 @@
 
 ### A. 使用 Codex 插件
 
-本地版请在解压后的仓库根目录运行 `codex plugin marketplace add .`，再执行下面后两条命令。仅在远程 v1.1.2 标签发布后，才可使用完整的 GitHub 安装命令：
+本地版请在解压后的仓库根目录运行 `codex plugin marketplace add .`，再执行下面后两条命令。仅在远程 v1.1.3 标签发布后，才可使用完整的 GitHub 安装命令：
 
 ```powershell
-codex plugin marketplace add wanluxiaowu/codex-nebula-meter --ref v1.1.2
+codex plugin marketplace add wanluxiaowu/codex-nebula-meter --ref v1.1.3
 codex plugin add nebula-meter@nebula-tools
 codex plugin list
 ```
 
-源码包为 `codex-nebula-meter-1.1.2.zip`，解压到固定位置。在含 `.agents` 与 `plugins` 的目录中将第一条命令换为 `codex plugin marketplace add .`。若 Git 无法访问私有仓库，优先采用此方式。
+源码包为 `codex-nebula-meter-1.1.3.zip`，解压到固定位置。在含 `.agents` 与 `plugins` 的目录中将第一条命令换为 `codex plugin marketplace add .`。若 Git 无法访问私有仓库，优先采用此方式。
 
 在新会话中说「打开星云余额悬浮窗」「检查 Nebula Meter 的运行状态」或「让余额悬浮窗随 Codex 启动」。安装本身不启动进程、不改启动项。首次打开时脚本在本机从源码编译并运行离线测试。需允许本地 PowerShell 脚本和桌面进程运行。
 
 ### B. 仅使用 Windows 便携版
 
-使用随附的 `NebulaMeter-Windows-1.1.2.zip`，解压到固定位置，双击 `NebulaMeter.exe`。无需插件或管理员权限。可用 `Get-FileHash .\NebulaMeter-Windows-1.1.2.zip` 对照 `SHA256SUMS.txt`。程序未做发布者签名。
+使用随附的 `NebulaMeter-Windows-1.1.3.zip`，解压到固定位置，双击 `NebulaMeter.exe`。无需插件或管理员权限。可用 `Get-FileHash .\NebulaMeter-Windows-1.1.3.zip` 对照 `SHA256SUMS.txt`。程序未做发布者签名。
 
 **已有独立版？** 两种方式共用本地偏好与单实例锁。检测到 `OtherInstallation` 表示启动快捷方式由另一位置的版本管理。可继续使用原面板；需要迁移时，先在原面板取消联动并退出，再用插件打开并重新勾选。不要同时部署两份启动项。
 
@@ -41,13 +41,15 @@ codex plugin list
 
 <img src="plugins/nebula-meter/assets/detail.png" width="350" alt="深色详情示例：固定会话、Token 与账单匹配情况">
 
-- **账户余额**：账户授权约 30 秒更新；手动校准按同一 Key 的用量变化估算，无法感知充值、退款或其他 Key 消费。令牌限额不是账户余额。
-- **本次**：约 2 秒检查本地用量事件，约每分钟更新账单，按模型、时间和 Token 数据做一对一匹配。没有共同请求 ID，可能漏配或误配，非平台正式对话级结算。
+- **账户余额**：账户授权约 60 秒更新；手动校准按同一 Key 的用量变化估算，无法感知充值、退款或其他 Key 消费。令牌限额不是账户余额。
+- **本次**：约 2 秒检查本地用量事件，启动时同步一次账单，之后有消费信号时通常每 5 分钟核对一次，空闲暂停，按模型、时间和 Token 数据做一对一匹配。没有共同请求 ID，可能漏配或误配，非平台正式对话级结算。
 - **`≈`** 表示含估算，**部分** 表示未能为所有记录计价，**旧** 表示上次同步值。定价与换算参数见 [Meter.cs](plugins/nebula-meter/source/Meter.cs) 和 [Nebula.cs](plugins/nebula-meter/source/Nebula.cs)。以平台账单为准。
 
 完整操作、计费边界和令牌设置见 [使用说明](plugins/nebula-meter/GUIDE.md)。
 
-## v1.1.2 本地同步
+## v1.1.3 按需同步
+
+出现「账单同步冷却中」时，倒计时结束后自动重试，无需反复点刷新。限流后会暂时延长查账间隔，余额查询和本地估算各自独立。重启需要先在线核实账单所属账户，冷却期内可能暂时显示旧余额。
 
 统一保存到 `%USERPROFILE%\.codex\nebula-meter`。首次启动合并旧偏好、加密授权和限流状态，不删除原文件。加密缓存按 Key 独立保留最近约 50,000 笔已收到的账单；不能补回平台不再返回且未缓存的记录。断网时显示上次成功同步值和时间，恢复后自动刷新。
 
@@ -64,7 +66,7 @@ codex plugin list
 .\plugins\nebula-meter\skills\nebula-meter\scripts\meter.ps1 -Action Status
 ```
 
-脚本还支持 `Open`、`Build`、`EnableLink`、`DisableLink`。`Build` 的输出路径为 `%LOCALAPPDATA%\NebulaMeter\app\1.1.2`，与上面手动指定的构建路径不同。`Status` 仅检查进程锁、可执行文件和快捷方式，不查询余额。
+脚本还支持 `Open`、`Build`、`EnableLink`、`DisableLink`。`Build` 的输出路径为 `%LOCALAPPDATA%\NebulaMeter\app\1.1.3`，与上面手动指定的构建路径不同。`Status` 仅检查进程锁、可执行文件和快捷方式，不查询余额。
 
 ## 卸载
 

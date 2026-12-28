@@ -17,8 +17,8 @@ using System.Windows.Threading;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 using Brushes=System.Windows.Media.Brushes;
-[assembly:System.Reflection.AssemblyVersion("1.1.2.0")]
-[assembly:System.Reflection.AssemblyFileVersion("1.1.2.0")]
+[assembly:System.Reflection.AssemblyVersion("1.1.3.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.1.3.0")]
 class Preferences {
  public string Thread="",Theme="系统",KeyId="";
  public decimal? Initial,Used;
@@ -140,20 +140,22 @@ class Widget:Window {
  }
  static string Stamp(DateTime t){return t==DateTime.MinValue?"未同步":t.ToString(t.Date==DateTime.Today?"HH:mm:ss":"MM-dd HH:mm");}
  void Render(){
-  bool estimate;var value=Amount(out estimate);bool stale=value.HasValue && (api.CachedBalance || (DateTime.Now-(estimate?api.UsageTime:api.AccountTime)).TotalSeconds>(estimate||!api.AccountMode?150:60));
+  bool estimate;var value=Amount(out estimate);bool stale=value.HasValue && (api.CachedBalance || (DateTime.Now-(estimate?api.UsageTime:api.AccountTime)).TotalSeconds>(estimate||!api.AccountMode?150:90));
   bool authProblem=api.AccountStatus.Contains("令牌") || api.AccountStatus.Contains("验证未通过") || api.AccountStatus.Contains("授权");
   bool pending=!api.AccountMode && api.UsageTime==DateTime.MinValue;
   balance.Text=value.HasValue?((stale?"旧":"")+(estimate?"≈":"")+"¥"+value.Value.ToString("0.00")):authProblem?"检查授权":api.AccountMode||pending?(busy?"同步中":"待同步"):"待设置";
   balance.Foreground=ColorOf(!value.HasValue||value<pref.Warning||stale?muted:fg);cost.Text=localError==""?total.Cost:"—";
+  var notice=api.BillNotice;
+  string status=api.Status;
   indicator.Foreground=ColorOf(api.Ok&&localError==""&&!stale?accent:muted);
-  if(!settings && !expanded)frame.ToolTip=(active==null?"未选择会话":active.Name)+"\n"+api.Status+" · 点击展开或收起，拖动调整位置";
+  if(!settings && !expanded)frame.ToolTip=(active==null?"未选择会话":active.Name)+"\n"+status+" · 点击展开或收起，拖动调整位置";
   else frame.ToolTip=null;
   if(!expanded)return;
   if(settings && body.Child!=null && body.Child==content && selector==null && content!=null && content.Tag as string=="settings")return;
   if(selector!=null && (selector.IsDropDownOpen || selector.IsMouseOver))return;
   content=new StackPanel();body.Child=content;selector=null;
   if(settings){content.Tag="settings";Edit();return;}
-  var title=new DockPanel{Margin=Pad(0,6)};title.Children.Add(Text("Nebula",17,fg,true));var state=Text(busy?"同步中…":api.Ok?"已连接":api.Status.Split('，')[0],11.5,api.Ok?accent:muted);state.HorizontalAlignment=HorizontalAlignment.Right;title.Children.Add(state);Add(title);
+  var title=new DockPanel{Margin=Pad(0,6)};title.Children.Add(Text("Nebula",17,fg,true));var state=Text(busy?"同步中…":api.Ok?"已连接":status.Split('，')[0],11.5,api.Ok?accent:muted);state.HorizontalAlignment=HorizontalAlignment.Right;title.Children.Add(state);Add(title);
   if(!value.HasValue){var bar=new DockPanel();var button=ActionButton(authProblem?"重新授权":"设置余额",()=>Settings(true));DockPanel.SetDock(button,Dock.Right);bar.Children.Add(button);bar.Children.Add(Text(authProblem?(api.AccountStatus.Contains("令牌无效")?"系统访问令牌无效":"请检查系统访问令牌"):api.AccountMode||pending?"等待余额同步":"当前 Key 未提供账户余额",12,sub));Add(bar);}
   else Row(estimate?"余额估算 · 仅扣此 Key":"账户余额",Stamp(estimate?api.UsageTime:api.AccountTime),stale?muted:sub);
   if(api.Today.HasValue && api.LogTime.Date==DateTime.Today)Row(api.CachedLog?"今日扣费 · 缓存记录":"今日扣费 · 此 Key 已返回记录","¥"+api.Today.Value.ToString("0.0000"));
@@ -172,7 +174,8 @@ class Widget:Window {
    if(total.Missing>0)Note(total.Missing+" 笔无可用价格，暂未计入。");
   }
   Note((api.CachedLog?"账单缓存  ":"账单更新  ")+Stamp(api.LogTime)+"   ·   用量  "+(api.AccountMode?"按需查询":Stamp(api.UsageTime)));
-  if(api.Log.Error!="")Note("账单："+api.Log.Error);
+  if(api.Log.Cooling)Note((status==notice && !busy?"":notice+"。")+"到期自动重试，期间继续本地估算。");
+  else if(notice!="")Note(notice);
   if(!api.AccountMode && api.Usage.Error!="")Note("用量："+api.Usage.Error);
   if(api.AccountMode && api.AccountStatus!="")Note(api.AccountStatus+(authProblem?"。请在设置中重新验证。":""));
   if(api.CacheError!="")Note(api.CacheError);
@@ -258,6 +261,8 @@ class Widget:Window {
    var bills=api.Bills;
    var t=await Task.Run(()=>{m.Read(file.PathName);return m.Sum(bills);});
    if(pref.Thread!=pinned)return;active=file;meter=m;total=t;localError="";
+   // Re-submit on each local read: a background Sync may just have replaced api.
+   if(m.Calls.Count>0)api.Observe(m.Calls[m.Calls.Count-1].At);
   }catch{localError="会话读取失败，请检查选择";}finally{reading=false;Render();}
  }
  async void Sync(bool force){
@@ -269,9 +274,13 @@ class Widget:Window {
   api.Ok=true;api.Status="已连接";api.LogTime=api.UsageTime=DateTime.Now;api.Today=1.246m;api.Used=2m;api.KeyId="sample";
   meter.Model="gpt-6.3-astra";total=new Totals{Input=163820,Output=7629,Cached=120000,Matched=11,Spent=.3026m,Estimated=1,Extra=.0083m};
   pref.Thread="example";threads.Add(new ThreadFile{Id="example",Name="示例对话  ·  账单核对"});
-  foreach(string name in new[]{"capsule","detail","settings","dark"}){
-   expanded=name!="capsule";settings=name=="settings";pref.Theme=name=="dark"?"深色":"浅色";
-   if(name=="dark"||name=="capsule"){api.BalanceNow=85.28m;api.AccountTime=DateTime.Now;}else api.BalanceNow=null;
+  foreach(string name in new[]{"capsule","detail","settings","dark","cooldown"}){
+   if(name=="cooldown"){
+    api.Log.Fail(new HttpFailure(429,"1200"),DateTime.UtcNow);api.CachedLog=true;
+    api.Status=api.BillNotice;api.Ok=false;
+   }
+   expanded=name!="capsule";settings=name=="settings";pref.Theme=(name=="dark"||name=="cooldown")?"深色":"浅色";
+   if(name=="dark"||name=="cooldown"||name=="capsule"){api.BalanceNow=85.28m;api.AccountTime=DateTime.Now;}else api.BalanceNow=null;
    Build();frame.Measure(new Size(Width,double.PositiveInfinity));var size=new Size(Width,Math.Ceiling(frame.DesiredSize.Height));frame.Arrange(new Rect(size));frame.UpdateLayout();
    var img=new RenderTargetBitmap((int)size.Width*2,(int)size.Height*2,192,192,PixelFormats.Pbgra32);img.Render(frame);var enc=new PngBitmapEncoder();enc.Frames.Add(BitmapFrame.Create(img));using(var f=File.Create(Path.Combine(folder,name+".png")))enc.Save(f);
   }

@@ -15,18 +15,24 @@ sealed class HttpFailure:Exception {
 // A manual refresh may skip normal scheduling but never a server cooldown.
 sealed class Channel {
  DateTime next,blocked;
- int failures;
+ int failures,slowdown;
  string error="";
  readonly string file;
  public Channel(string path=null){
   file=path;
   if(file!=null)try{
    DateTime until;
-   if(File.Exists(file) && DateTime.TryParseExact(File.ReadAllText(file),"o",CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind,out until) && until>DateTime.UtcNow){blocked=until;error="请求受限";next=blocked;}
+   if(File.Exists(file) && DateTime.TryParseExact(File.ReadAllText(file),"o",CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind,out until) && until>DateTime.UtcNow){blocked=until;error="请求受限";next=blocked;slowdown=1;}
   }catch(IOException){}catch(UnauthorizedAccessException){}
  }
  public Channel Copy(){return (Channel)MemberwiseClone();}
  public bool Due(DateTime now,bool force){return now>=blocked && (force || now>=next);}
+ public bool Cooling {get{return DateTime.UtcNow<blocked;}}
+ public string Countdown(DateTime now){
+  if(blocked<=now)return "";
+  long left=(long)Math.Ceiling((blocked-now).TotalSeconds);
+  return (left/60).ToString("00")+":"+(left%60).ToString("00");
+ }
  public string Error {get{
   if(error=="" || next<=DateTime.UtcNow)return error;
   var local=next.ToLocalTime();return error+"，"+local.ToString(local.Date==DateTime.Today?"HH:mm:ss":"MM-dd HH:mm")+" 重试";
@@ -45,20 +51,26 @@ sealed class Channel {
    default:return "网络异常 ("+net.Status+")";
   }
  }
- public void Success(DateTime now,int seconds){failures=0;error="";next=now.AddSeconds(seconds);}
- public void Fail(Exception ex,DateTime now){
+ public void Success(DateTime now,int seconds,bool adaptive=false){
+  failures=0;error="";
+  if(adaptive && slowdown>0){seconds*=1<<slowdown;slowdown--;}
+  next=now.AddSeconds(seconds);
+ }
+ public void Fail(Exception ex,DateTime now,int minimumFallback=0){
   var http=ex as HttpFailure;
   bool transient=ex is WebException || ex is IOException || (http!=null && (http.Code>=500 || http.Code==408));
   failures=Math.Min(6,failures+1);
   next=now.AddSeconds(Math.Min(240,(transient?10:30)*(1<<(failures-1))));
   error=Explain(ex);
   if(http==null)return;
+  if(http.Code==429)slowdown=Math.Min(2,slowdown+1);
   DateTime until;long seconds;
   if(long.TryParse(http.Retry,NumberStyles.None,CultureInfo.InvariantCulture,out seconds) && seconds>0)
    until=seconds>=(DateTime.MaxValue-now).TotalSeconds?DateTime.MaxValue:now.AddSeconds(seconds);
   else if(!DateTime.TryParseExact(http.Retry,"R",CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal|DateTimeStyles.AdjustToUniversal,out until) || until<=now){
    if(http.Code!=429)return;
-   until=now.AddSeconds(Math.Max(120,(next-now).TotalSeconds));
+   int fallback=minimumFallback*(1<<(slowdown-1));
+   until=now.AddSeconds(Math.Max(Math.Max(120,fallback),(next-now).TotalSeconds));
   }
   blocked=next=until;
   if(file!=null)try{Directory.CreateDirectory(Path.GetDirectoryName(file));File.WriteAllText(file,until.ToString("o",CultureInfo.InvariantCulture));}catch(IOException){}catch(UnauthorizedAccessException){}
@@ -74,7 +86,23 @@ partial class Api {
  public bool AccountMode;
  bool rejected;
  sealed class RejectedToken:Exception {}
- public bool Due(){var now=DateTime.UtcNow;return Log.Due(now,false)||(AccountMode?!rejected && Account.Due(now,false):Usage.Due(now,false));}
+ const int BillSeconds=300,AccountSeconds=60;
+ // A cold start needs a live bill response to establish the account ID. After
+ // that, independent balance/usage probes can wake even a pinned, idle thread.
+ bool billPending=true;
+ long observedAt;
+ public void Observe(long at){
+  if(at<=observedAt)return;
+  observedAt=at;
+  if(LogTime==DateTime.MinValue || at>=new DateTimeOffset(LogTime).ToUnixTimeSeconds())billPending=true;
+ }
+ public string BillNotice {get{
+  var left=Log.Countdown(DateTime.UtcNow);
+  if(left!="")return "账单同步冷却中 · "+left;
+  if(Log.Error.StartsWith("请求受限"))return "账单等待重试";
+  return Log.Error==""?"":"账单："+Log.Error;
+ }}
+ public bool Due(){var now=DateTime.UtcNow;return (billPending && Log.Due(now,false))||(AccountMode?!rejected && Account.Due(now,false):Usage.Due(now,false));}
  public const decimal Unit=500000m;
  public static readonly string Home=Environment.GetEnvironmentVariable("CODEX_HOME")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex");
  public static readonly string Dir=State.Root;
@@ -83,7 +111,13 @@ partial class Api {
  public decimal? BalanceNow,Today,Used,Allowance;
  public long User,Oldest;
  public DateTime LogTime,AccountTime,UsageTime;
- public string Status="正在连接",AccountStatus="",KeyId="";
+ bool showBillStatus;
+ string status="正在连接";
+ public string Status {
+  get{return showBillStatus?BillNotice:status;}
+  set{showBillStatus=false;status=value;}
+ }
+ public string AccountStatus="",KeyId="";
  public bool Limited,Ok;
  public static string Provider(string cfg){
   var section="";string provider=null;var hosts=new Dictionary<string,string>();
@@ -110,7 +144,7 @@ partial class Api {
   var req=(HttpWebRequest)WebRequest.Create("https://apinebula.cc"+path);
   req.Timeout=18000;req.ReadWriteTimeout=18000;req.AllowAutoRedirect=false;req.Method="GET";
   req.AutomaticDecompression=DecompressionMethods.GZip|DecompressionMethods.Deflate;
-  req.UserAgent="NebulaMeter/1.1.2";req.Headers["Authorization"]="Bearer "+key;
+  req.UserAgent="NebulaMeter/1.1.3";req.Headers["Authorization"]="Bearer "+key;
   if(user>0)req.Headers["New-Api-User"]=user.ToString();
   HttpWebResponse response;
   try{response=(HttpWebResponse)req.GetResponse();}
@@ -173,20 +207,26 @@ partial class Api {
   if(hasUser!=AccountMode){rejected=false;CachedBalance=false;BalanceNow=Allowance=Used=null;AccountTime=UsageTime=DateTime.MinValue;AccountStatus="";force=true;}
   AccountMode=hasUser;
   bool waiting=AccountStatus.StartsWith("等待账单") && User<=0;
-  if((!verify || User<=0) && Log.Due(DateTime.UtcNow,force)){
-   try{Logs(Request("/api/log/token",key,0));Log.Success(DateTime.UtcNow,60);}
-   catch(Exception ex){Log.Fail(ex,DateTime.UtcNow);CachedLog=LogTime!=DateTime.MinValue;}
+  bool fetched=false;
+  bool needBills=verify?User<=0:force || billPending;
+  if(needBills && Log.Due(DateTime.UtcNow,force)){
+   try{Logs(Request("/api/log/token",key,0));Log.Success(DateTime.UtcNow,BillSeconds,true);billPending=false;fetched=true;}
+   catch(Exception ex){billPending=true;Log.Fail(ex,DateTime.UtcNow,BillSeconds);CachedLog=LogTime!=DateTime.MinValue;}
   }
   string result="";
   if(verify || (hasUser && !rejected && Account.Due(DateTime.UtcNow,force || (waiting && User>0)))){
+   var previous=BalanceNow;
    result=CheckAccount(candidate);
+   if(!fetched && result=="" && BalanceNow<previous)billPending=true;
    if(!verify || result=="" || (hasUser && !Account.Due(DateTime.UtcNow,true)))AccountStatus=result;
   }else if(hasUser && Account.Error!="" && AccountStatus==""){
    AccountStatus="账户："+Account.Error;
   }else if(!hasUser && Usage.Due(DateTime.UtcNow,force)){
    try{
     var d=Request("/api/usage/token/",key,0).Obj("data");if(d.Get("total_used")==null)throw new InvalidDataException();
-    Used=d.N("total_used")/Unit;UsageTime=DateTime.Now;Limited=object.Equals(d.Get("unlimited_quota"),false);
+    decimal newUsed=d.N("total_used")/Unit;
+    if(!fetched && newUsed>Used)billPending=true;
+    Used=newUsed;UsageTime=DateTime.Now;Limited=object.Equals(d.Get("unlimited_quota"),false);
     Allowance=Limited && d.Get("total_available")!=null?(decimal?)(d.N("total_available")/Unit):null;
     BalanceNow=Balance(d);if(BalanceNow.HasValue)AccountTime=UsageTime;
     CachedBalance=false;Usage.Success(DateTime.UtcNow,120);
@@ -194,8 +234,8 @@ partial class Api {
   }
   if((AccountMode?AccountStatus:Usage.Error)!="" && (BalanceNow.HasValue || Used.HasValue))CachedBalance=true;
   var message=AccountMode?AccountStatus:(Usage.Error==""?"":"用量："+Usage.Error);
-  if((message=="" || (User<=0 && AccountMode && message.StartsWith("等待账单"))) && Log.Error!="")message="账单："+Log.Error;
-  Ok=message=="";Status=Ok?"已连接":message;
+  showBillStatus=(message=="" || (User<=0 && AccountMode && message.StartsWith("等待账单"))) && Log.Error!="";
+  Ok=message=="" && !showBillStatus;status=Ok?"已连接":message;
   return result;
  }
  string CheckAccount(string candidate){
@@ -204,7 +244,7 @@ partial class Api {
   try{value=candidate??ReadToken();}
   catch{Account.Success(DateTime.UtcNow,120);return "账户授权无法读取，请重新设置";}
   if(!ValidToken(value)){Account.Success(DateTime.UtcNow,120);return "账户令牌格式错误，请重新复制";}
-  if(User<=0){Account.Success(DateTime.UtcNow,30);return "等待账单确认账户 ID";}
+  if(User<=0){Account.Success(DateTime.UtcNow,AccountSeconds);return "等待账单确认账户 ID";}
   decimal quota;
   try{
    var d=Request("/api/user/self",value,User).Obj("data");
@@ -222,7 +262,7 @@ partial class Api {
    try{SaveToken(value);}catch{return "验证通过，但未能保存，请检查本地权限";}
    Used=Allowance=null;UsageTime=DateTime.MinValue;
   }
-  rejected=false;CachedBalance=false;AccountMode=true;BalanceNow=quota;AccountTime=DateTime.Now;Account.Success(DateTime.UtcNow,30);return "";
+  rejected=false;CachedBalance=false;AccountMode=true;BalanceNow=quota;AccountTime=DateTime.Now;Account.Success(DateTime.UtcNow,AccountSeconds);return "";
  }
- void Reset(){rejected=AccountMode=CachedLog=CachedBalance=false;cachePath=null;CacheError="";Oldest=0;Ok=false;AccountStatus="";Bills=new List<Bill>();Used=Today=BalanceNow=Allowance=null;User=0;KeyId="";UsageTime=AccountTime=LogTime=DateTime.MinValue;}
+ void Reset(){billPending=true;observedAt=0;rejected=AccountMode=CachedLog=CachedBalance=false;cachePath=null;CacheError="";Oldest=0;Ok=false;AccountStatus="";Bills=new List<Bill>();Used=Today=BalanceNow=Allowance=null;User=0;KeyId="";UsageTime=AccountTime=LogTime=DateTime.MinValue;}
 }
