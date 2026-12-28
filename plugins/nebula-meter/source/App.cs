@@ -17,6 +17,8 @@ using System.Windows.Threading;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 using Brushes=System.Windows.Media.Brushes;
+[assembly:System.Reflection.AssemblyVersion("1.1.2.0")]
+[assembly:System.Reflection.AssemblyFileVersion("1.1.2.0")]
 class Preferences {
  public string Thread="",Theme="系统",KeyId="";
  public decimal? Initial,Used;
@@ -24,7 +26,7 @@ class Preferences {
  public decimal Warning=10;
  public static string FileName{get{return Path.Combine(Api.Dir,"settings.json");}}
  public static Preferences Read(){try{return new JavaScriptSerializer().Deserialize<Preferences>(File.ReadAllText(FileName))??new Preferences();}catch{return new Preferences();}}
- public void Save(){try{Directory.CreateDirectory(Api.Dir);File.WriteAllText(FileName,new JavaScriptSerializer().Serialize(this));}catch{MessageBox.Show("无法保存偏好，请检查本地目录权限。");}}
+ public void Save(){try{Directory.CreateDirectory(Api.Dir);State.Atomic(FileName,Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(this)));}catch{MessageBox.Show("无法保存偏好，请检查本地目录权限。");}}
 }
 class ThreadFile {
  public string Id,Name,PathName;
@@ -99,6 +101,7 @@ class Widget:Window {
   handle=new WindowInteropHelper(this);Build();
   KeyDown+=(s,e)=>{if(e.Key==Key.Escape){if(settings)Settings(false);else Toggle(false);}};
   if(image)return;
+  api.WarmStart();
   SourceInitialized+=(s,e)=>{host=owner==IntPtr.Zero?Host.Find():owner;if(Host.Open(host))handle.Owner=host;else if(owner==IntPtr.Zero){host=IntPtr.Zero;Topmost=true;ShowInTaskbar=true;}else{Dispatcher.BeginInvoke(new Action(Close));return;}Place();};
   SizeChanged+=(s,e)=>Place();
   Loaded+=(s,e)=>{timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(350)};int tick=0;timer.Tick+=(o,a)=>{
@@ -135,22 +138,25 @@ class Widget:Window {
  decimal? Amount(out bool estimate){estimate=false;if(api.BalanceNow.HasValue)return api.BalanceNow;
   if(pref.KeyId!=""&&pref.KeyId==api.KeyId&&pref.Used.HasValue&&pref.Initial.HasValue&&api.Used>=pref.Used){estimate=true;return Api.Calibrated(pref.Initial,pref.Used,api.Used);}return null;
  }
- static string Stamp(DateTime t){return t==DateTime.MinValue?"未同步":t.ToString("HH:mm:ss");}
+ static string Stamp(DateTime t){return t==DateTime.MinValue?"未同步":t.ToString(t.Date==DateTime.Today?"HH:mm:ss":"MM-dd HH:mm");}
  void Render(){
-  bool estimate;var value=Amount(out estimate);bool stale=value.HasValue && (DateTime.Now-(estimate?api.UsageTime:api.AccountTime)).TotalSeconds>(estimate||!api.AccountMode?150:60);
-  balance.Text=value.HasValue?((stale?"旧":"")+(estimate?"≈":"")+"¥"+value.Value.ToString("0.00")):api.AccountMode?(api.AccountStatus==""?"同步中":"检查授权"):"待设置";
+  bool estimate;var value=Amount(out estimate);bool stale=value.HasValue && (api.CachedBalance || (DateTime.Now-(estimate?api.UsageTime:api.AccountTime)).TotalSeconds>(estimate||!api.AccountMode?150:60));
+  bool authProblem=api.AccountStatus.Contains("令牌") || api.AccountStatus.Contains("验证未通过") || api.AccountStatus.Contains("授权");
+  bool pending=!api.AccountMode && api.UsageTime==DateTime.MinValue;
+  balance.Text=value.HasValue?((stale?"旧":"")+(estimate?"≈":"")+"¥"+value.Value.ToString("0.00")):authProblem?"检查授权":api.AccountMode||pending?(busy?"同步中":"待同步"):"待设置";
   balance.Foreground=ColorOf(!value.HasValue||value<pref.Warning||stale?muted:fg);cost.Text=localError==""?total.Cost:"—";
   indicator.Foreground=ColorOf(api.Ok&&localError==""&&!stale?accent:muted);
-  if(!settings)frame.ToolTip=(active==null?"未选择会话":active.Name)+"\n"+api.Status+" · 点击展开或收起，拖动调整位置";
+  if(!settings && !expanded)frame.ToolTip=(active==null?"未选择会话":active.Name)+"\n"+api.Status+" · 点击展开或收起，拖动调整位置";
+  else frame.ToolTip=null;
   if(!expanded)return;
   if(settings && body.Child!=null && body.Child==content && selector==null && content!=null && content.Tag as string=="settings")return;
   if(selector!=null && (selector.IsDropDownOpen || selector.IsMouseOver))return;
   content=new StackPanel();body.Child=content;selector=null;
   if(settings){content.Tag="settings";Edit();return;}
-  var title=new DockPanel{Margin=Pad(0,6)};title.Children.Add(Text("Nebula",17,fg,true));var state=Text(busy?"同步中…":api.Status,11.5,api.Ok?accent:muted);state.HorizontalAlignment=HorizontalAlignment.Right;title.Children.Add(state);Add(title);
-  if(!value.HasValue){var bar=new DockPanel();var button=ActionButton("设置余额",()=>Settings(true));DockPanel.SetDock(button,Dock.Right);bar.Children.Add(button);bar.Children.Add(Text(api.AccountMode?"请检查系统访问令牌":"当前 Key 未提供账户余额",12,sub));Add(bar);}
+  var title=new DockPanel{Margin=Pad(0,6)};title.Children.Add(Text("Nebula",17,fg,true));var state=Text(busy?"同步中…":api.Ok?"已连接":api.Status.Split('，')[0],11.5,api.Ok?accent:muted);state.HorizontalAlignment=HorizontalAlignment.Right;title.Children.Add(state);Add(title);
+  if(!value.HasValue){var bar=new DockPanel();var button=ActionButton(authProblem?"重新授权":"设置余额",()=>Settings(true));DockPanel.SetDock(button,Dock.Right);bar.Children.Add(button);bar.Children.Add(Text(authProblem?(api.AccountStatus.Contains("令牌无效")?"系统访问令牌无效":"请检查系统访问令牌"):api.AccountMode||pending?"等待余额同步":"当前 Key 未提供账户余额",12,sub));Add(bar);}
   else Row(estimate?"余额估算 · 仅扣此 Key":"账户余额",Stamp(estimate?api.UsageTime:api.AccountTime),stale?muted:sub);
-  if(api.Today.HasValue)Row("今日扣费 · 此 Key 已返回记录","¥"+api.Today.Value.ToString("0.0000"));
+  if(api.Today.HasValue && api.LogTime.Date==DateTime.Today)Row(api.CachedLog?"今日扣费 · 缓存记录":"今日扣费 · 此 Key 已返回记录","¥"+api.Today.Value.ToString("0.0000"));
   if(api.Allowance.HasValue)Row("令牌剩余 · 非账户余额","¥"+api.Allowance.Value.ToString("0.00"));
   Line();Add(Text(pref.Thread==""?"跟随最近活动 · 并非前台标签":"固定会话",11.5,sub,true));
   var list=new List<ThreadFile>{new ThreadFile{Id="",Name="跟随最近活动"}};list.AddRange(threads);
@@ -165,10 +171,13 @@ class Widget:Window {
    if(total.Estimated>0)Note(total.Estimated+" 笔待核对，已按 CODEX 参考价估算 ¥"+total.Extra.ToString("0.0000")+"。");
    if(total.Missing>0)Note(total.Missing+" 笔无可用价格，暂未计入。");
   }
-  Note("账单更新  "+Stamp(api.LogTime)+"   ·   用量  "+(api.AccountMode?"按需查询":Stamp(api.UsageTime)));
+  Note((api.CachedLog?"账单缓存  ":"账单更新  ")+Stamp(api.LogTime)+"   ·   用量  "+(api.AccountMode?"按需查询":Stamp(api.UsageTime)));
   if(api.Log.Error!="")Note("账单："+api.Log.Error);
   if(!api.AccountMode && api.Usage.Error!="")Note("用量："+api.Usage.Error);
-  if(api.AccountMode && api.AccountStatus!="")Note(api.AccountStatus+"。可在设置中重新验证。");
+  if(api.AccountMode && api.AccountStatus!="")Note(api.AccountStatus+(authProblem?"。请在设置中重新验证。":""));
+  if(api.CacheError!="")Note(api.CacheError);
+  if(State.Warning!="")Note(State.Warning);
+  if(!api.Ok && api.KeyId=="")Note(api.Status);
   Add(Buttons(ActionButton("刷新",()=>Sync(true),true),ActionButton("控制台",ConsolePage),ActionButton("设置",()=>Settings(true)),ActionButton("退出",Close)));
  }
  static void ConsolePage(){try{Process.Start(new ProcessStartInfo("https://apinebula.cc/zh/console"){UseShellExecute=true});}catch{MessageBox.Show("请打开 Nebula 控制台。");}}
@@ -208,7 +217,7 @@ class Widget:Window {
   Add(Buttons(ActionButton("前往控制台",ConsolePage),ActionButton("校准余额",()=>{
    decimal x;if(!decimal.TryParse(amount.Text,out x)||x<0){msg.Text="请输入有效金额。";return;}
    if(api.AccountMode){msg.Text="当前使用账户授权。要改用校准，请先清除余额设置。";return;}
-   if(!api.Used.HasValue || (DateTime.Now-api.UsageTime).TotalSeconds>45){
+   if(api.CachedBalance || !api.Used.HasValue || (DateTime.Now-api.UsageTime).TotalSeconds>45){
     if(!api.Usage.Due(DateTime.UtcNow,true)){msg.Text="用量："+api.Usage.Error;return;}
     msg.Text="请在用量更新后重新点击校准。";Sync(true);return;
    }
@@ -272,6 +281,7 @@ class Widget:Window {
    try{
     if(args[0]=="--watch")return CodexLink.Watch();
     if(args[0]=="--follow-activity"){
+     State.Prepare();
      if(File.Exists(Preferences.FileName)){
       var json=new JavaScriptSerializer();
       var options=json.Deserialize<Dictionary<string,object>>(File.ReadAllText(Preferences.FileName));
@@ -292,6 +302,7 @@ class Widget:Window {
   if(args.Length==2 && args[0]=="--preview"){var sample=new Widget(new Preferences(),true);sample.Snapshot(args[1]);return 0;}
   bool created;using(var m=new Mutex(true,CodexLink.WidgetMutex,out created)){
    if(!created)return 0;
+   State.Prepare();
    var prefs=Preferences.Read();
    app.Run(new Widget(prefs,false,owner));return 0;
   }

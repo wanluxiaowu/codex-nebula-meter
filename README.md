@@ -19,21 +19,21 @@
 
 ### A. 使用 Codex 插件
 
-需要带 `codex plugin` 命令的 Codex CLI、Git 和仓库读取权限。在 PowerShell 中执行：
+本地版请在解压后的仓库根目录运行 `codex plugin marketplace add .`，再执行下面后两条命令。仅在远程 v1.1.2 标签发布后，才可使用完整的 GitHub 安装命令：
 
 ```powershell
-codex plugin marketplace add wanluxiaowu/codex-nebula-meter --ref v1.1.1
+codex plugin marketplace add wanluxiaowu/codex-nebula-meter --ref v1.1.2
 codex plugin add nebula-meter@nebula-tools
 codex plugin list
 ```
 
-也可下载 [Release](https://github.com/wanluxiaowu/codex-nebula-meter/releases/tag/v1.1.1) 的 `codex-nebula-meter-1.1.1.zip`，解压到固定位置。在含 `.agents` 与 `plugins` 的目录中将第一条命令换为 `codex plugin marketplace add .`。若 Git 无法访问私有仓库，优先采用此方式。
+源码包为 `codex-nebula-meter-1.1.2.zip`，解压到固定位置。在含 `.agents` 与 `plugins` 的目录中将第一条命令换为 `codex plugin marketplace add .`。若 Git 无法访问私有仓库，优先采用此方式。
 
 在新会话中说「打开星云余额悬浮窗」「检查 Nebula Meter 的运行状态」或「让余额悬浮窗随 Codex 启动」。安装本身不启动进程、不改启动项。首次打开时脚本在本机从源码编译并运行离线测试。需允许本地 PowerShell 脚本和桌面进程运行。
 
 ### B. 仅使用 Windows 便携版
 
-从 [Release](https://github.com/wanluxiaowu/codex-nebula-meter/releases/tag/v1.1.1) 下载 `NebulaMeter-Windows-1.1.1.zip`，解压到固定位置，双击 `NebulaMeter.exe`。无需插件或管理员权限。可用 `Get-FileHash .\NebulaMeter-Windows-1.1.1.zip` 对照 `SHA256SUMS.txt`。程序未做发布者签名。
+使用随附的 `NebulaMeter-Windows-1.1.2.zip`，解压到固定位置，双击 `NebulaMeter.exe`。无需插件或管理员权限。可用 `Get-FileHash .\NebulaMeter-Windows-1.1.2.zip` 对照 `SHA256SUMS.txt`。程序未做发布者签名。
 
 **已有独立版？** 两种方式共用本地偏好与单实例锁。检测到 `OtherInstallation` 表示启动快捷方式由另一位置的版本管理。可继续使用原面板；需要迁移时，先在原面板取消联动并退出，再用插件打开并重新勾选。不要同时部署两份启动项。
 
@@ -46,6 +46,10 @@ codex plugin list
 - **`≈`** 表示含估算，**部分** 表示未能为所有记录计价，**旧** 表示上次同步值。定价与换算参数见 [Meter.cs](plugins/nebula-meter/source/Meter.cs) 和 [Nebula.cs](plugins/nebula-meter/source/Nebula.cs)。以平台账单为准。
 
 完整操作、计费边界和令牌设置见 [使用说明](plugins/nebula-meter/GUIDE.md)。
+
+## v1.1.2 本地同步
+
+统一保存到 `%USERPROFILE%\.codex\nebula-meter`。首次启动合并旧偏好、加密授权和限流状态，不删除原文件。加密缓存按 Key 独立保留最近约 50,000 笔已收到的账单；不能补回平台不再返回且未缓存的记录。断网时显示上次成功同步值和时间，恢复后自动刷新。
 
 ## 数据边界
 
@@ -60,7 +64,7 @@ codex plugin list
 .\plugins\nebula-meter\skills\nebula-meter\scripts\meter.ps1 -Action Status
 ```
 
-脚本还支持 `Open`、`Build`、`EnableLink`、`DisableLink`。`Build` 的输出路径为 `%LOCALAPPDATA%\NebulaMeter\app\1.1.1`，与上面手动指定的构建路径不同。`Status` 仅检查进程锁、可执行文件和快捷方式，不查询余额。
+脚本还支持 `Open`、`Build`、`EnableLink`、`DisableLink`。`Build` 的输出路径为 `%LOCALAPPDATA%\NebulaMeter\app\1.1.2`，与上面手动指定的构建路径不同。`Status` 仅检查进程锁、可执行文件和快捷方式，不查询余额。
 
 ## 卸载
 
@@ -71,4 +75,4 @@ codex plugin remove nebula-meter@nebula-tools
 codex plugin marketplace remove nebula-tools
 ```
 
-卸载插件不会删除独立程序和本机偏好。确认不再使用任何版本后，可删除 `%LOCALAPPDATA%\NebulaMeter`，并在平台撤销可选系统访问令牌。
+卸载插件不会删除独立程序和本机偏好。确认不再使用任何版本后，按使用说明清理新旧数据目录，并在平台撤销可选系统访问令牌。

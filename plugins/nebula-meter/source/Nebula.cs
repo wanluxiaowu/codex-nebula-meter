@@ -22,17 +22,36 @@ sealed class Channel {
   file=path;
   if(file!=null)try{
    DateTime until;
-   if(File.Exists(file) && DateTime.TryParseExact(File.ReadAllText(file),"o",CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind,out until) && until>DateTime.UtcNow){blocked=until;error="请求受限";}
+   if(File.Exists(file) && DateTime.TryParseExact(File.ReadAllText(file),"o",CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind,out until) && until>DateTime.UtcNow){blocked=until;error="请求受限";next=blocked;}
   }catch(IOException){}catch(UnauthorizedAccessException){}
  }
  public Channel Copy(){return (Channel)MemberwiseClone();}
  public bool Due(DateTime now,bool force){return now>=blocked && (force || now>=next);}
- public string Error {get{return blocked>DateTime.UtcNow ? error+"，"+blocked.ToLocalTime().ToString("HH:mm:ss")+" 后重试" : error;}}
+ public string Error {get{
+  if(error=="" || next<=DateTime.UtcNow)return error;
+  var local=next.ToLocalTime();return error+"，"+local.ToString(local.Date==DateTime.Today?"HH:mm:ss":"MM-dd HH:mm")+" 重试";
+ }}
+ public static string Explain(Exception ex){
+  var http=ex as HttpFailure;
+  if(http!=null)return (http.Code==429?"请求受限 ":http.Code>=500?"服务异常 ":http.Code==401 || http.Code==403?"授权失败 ":"")+"HTTP "+http.Code;
+  var net=ex as WebException;
+  if(net==null)return ex is IOException?"读取中断":"响应异常";
+  switch(net.Status){
+   case WebExceptionStatus.Timeout:return "请求超时";
+   case WebExceptionStatus.NameResolutionFailure:case WebExceptionStatus.ProxyNameResolutionFailure:return "域名解析失败";
+   case WebExceptionStatus.ConnectFailure:return "连接失败";
+   case WebExceptionStatus.TrustFailure:case WebExceptionStatus.SecureChannelFailure:return "TLS 连接失败";
+   case WebExceptionStatus.ReceiveFailure:case WebExceptionStatus.SendFailure:case WebExceptionStatus.ConnectionClosed:case WebExceptionStatus.KeepAliveFailure:return "连接中断";
+   default:return "网络异常 ("+net.Status+")";
+  }
+ }
  public void Success(DateTime now,int seconds){failures=0;error="";next=now.AddSeconds(seconds);}
  public void Fail(Exception ex,DateTime now){
-  failures=Math.Min(4,failures+1);next=now.AddSeconds(15*(1<<failures));
   var http=ex as HttpFailure;
-  error=http!=null?"HTTP "+http.Code:ex is WebException?"网络异常":"响应异常";
+  bool transient=ex is WebException || ex is IOException || (http!=null && (http.Code>=500 || http.Code==408));
+  failures=Math.Min(6,failures+1);
+  next=now.AddSeconds(Math.Min(240,(transient?10:30)*(1<<(failures-1))));
+  error=Explain(ex);
   if(http==null)return;
   DateTime until;long seconds;
   if(long.TryParse(http.Retry,NumberStyles.None,CultureInfo.InvariantCulture,out seconds) && seconds>0)
@@ -45,7 +64,7 @@ sealed class Channel {
   if(file!=null)try{Directory.CreateDirectory(Path.GetDirectoryName(file));File.WriteAllText(file,until.ToString("o",CultureInfo.InvariantCulture));}catch(IOException){}catch(UnauthorizedAccessException){}
  }
 }
-class Api {
+partial class Api {
  public Channel Log=new Channel(),Usage=new Channel(),Account=new Channel();
  public static Api Live(){return new Api{Log=new Channel(Path.Combine(Dir,"log.retry")),Usage=new Channel(Path.Combine(Dir,"usage.retry")),Account=new Channel(Path.Combine(Dir,"account.retry"))};}
  public Api Copy(){var a=(Api)MemberwiseClone();a.Log=Log.Copy();a.Usage=Usage.Copy();a.Account=Account.Copy();return a;}
@@ -53,10 +72,12 @@ class Api {
  public Func<string> ReadToken=UserToken;
  public Action<string> SaveToken=Store;
  public bool AccountMode;
- public bool Due(){var now=DateTime.UtcNow;return Log.Due(now,false)||(AccountMode?Account:Usage).Due(now,false);}
+ bool rejected;
+ sealed class RejectedToken:Exception {}
+ public bool Due(){var now=DateTime.UtcNow;return Log.Due(now,false)||(AccountMode?!rejected && Account.Due(now,false):Usage.Due(now,false));}
  public const decimal Unit=500000m;
  public static readonly string Home=Environment.GetEnvironmentVariable("CODEX_HOME")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex");
- public static readonly string Dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"NebulaMeter");
+ public static readonly string Dir=State.Root;
  public static string AuthFile {get{return Path.Combine(Dir,"user.bin");}}
  public List<Bill> Bills=new List<Bill>();
  public decimal? BalanceNow,Today,Used,Allowance;
@@ -82,18 +103,14 @@ class Api {
  public static void Clear(){File.Delete(AuthFile);}
  static void Store(string token){
   Directory.CreateDirectory(Dir);
-  var temp=AuthFile+"."+Guid.NewGuid()+".tmp";
-  try{
-   File.WriteAllBytes(temp,ProtectedData.Protect(Encoding.UTF8.GetBytes(token),null,DataProtectionScope.CurrentUser));
-   if(File.Exists(AuthFile))File.Replace(temp,AuthFile,null);else File.Move(temp,AuthFile);
-  }finally{if(File.Exists(temp))File.Delete(temp);}
+  State.Atomic(AuthFile,ProtectedData.Protect(Encoding.UTF8.GetBytes(token),null,DataProtectionScope.CurrentUser));
  }
  static string UserToken(){return Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(AuthFile),null,DataProtectionScope.CurrentUser));}
  static D Get(string path,string key,long user=0){
   var req=(HttpWebRequest)WebRequest.Create("https://apinebula.cc"+path);
   req.Timeout=18000;req.ReadWriteTimeout=18000;req.AllowAutoRedirect=false;req.Method="GET";
   req.AutomaticDecompression=DecompressionMethods.GZip|DecompressionMethods.Deflate;
-  req.UserAgent="NebulaMeter/1.1.1";req.Headers["Authorization"]="Bearer "+key;
+  req.UserAgent="NebulaMeter/1.1.2";req.Headers["Authorization"]="Bearer "+key;
   if(user>0)req.Headers["New-Api-User"]=user.ToString();
   HttpWebResponse response;
   try{response=(HttpWebResponse)req.GetResponse();}
@@ -106,46 +123,62 @@ class Api {
   using(var r=response){
    if(r.StatusCode!=HttpStatusCode.OK || !r.ContentType.Contains("json"))throw new InvalidDataException();
    using(var reader=new StreamReader(r.GetResponseStream(),Encoding.UTF8)){
-    var d=Json.Parse(reader.ReadToEnd());if(d.Get("success") is bool && !(bool)d["success"])throw new InvalidDataException();return d;
+    return ValidateReply(path,Json.Parse(reader.ReadToEnd()));
    }
   }
  }
+ public static D ValidateReply(string path,D data){
+  if(object.Equals(data.Get("success"),false)){
+   var msg=data.S("message").ToLowerInvariant();
+   if(path=="/api/user/self" && msg.Contains("token") && (msg.Contains("无效") || msg.Contains("失效") || msg.Contains("过期") || msg.Contains("invalid") || msg.Contains("expired")))throw new RejectedToken();
+   throw new InvalidDataException();
+  }
+  return data;
+ }
  public void Logs(D data){
   var rows=data.Get("data") as System.Collections.IList; if(rows==null)throw new InvalidDataException();
-  var list=new List<Bill>();long owner=0,old=long.MaxValue;decimal day=0;
-  long midnight=new DateTimeOffset(DateTime.Today).ToUnixTimeSeconds();
+  var list=new List<Bill>();long owner=0;
   foreach(D d in rows){
    if(d.N("type")!=2 || d.Get("quota")==null)continue;
    var extra=d.S("other");D other=null;
    if(extra.StartsWith("{")){try{other=Json.Parse(extra);}catch(ArgumentException){}}
    var b=new Bill{Model=d.S("model_name"),At=d.N("created_at"),Input=d.N("prompt_tokens"),Output=d.N("completion_tokens"),Cached=other.N("cache_tokens"),Quota=d.N("quota")};
    if(d.N("user_id")<=0)owner=-1;else if(owner==0)owner=d.N("user_id");else if(owner!=d.N("user_id"))owner=-1;
-   if(b.At>=midnight)day+=b.Quota/Unit;
-   list.Add(b);old=Math.Min(old,b.At);
+   list.Add(b);
   }
-  User=owner;Oldest=old;Bills=list;Today=day;LogTime=DateTime.Now;
+  Bills=Merge(Bills,list);User=owner;UpdateDay();LogTime=DateTime.Now;CachedLog=false;
  }
  public string Sync(bool force,string candidate=null){
+  return SyncCore(force,candidate,false);
+ }
+ public void WarmStart(){SyncCore(false,null,true);}
+ string SyncCore(bool force,string candidate,bool cacheOnly){
   ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
   try{
    if(Provider(File.ReadAllText(Path.Combine(Home,"config.toml")))==null){Reset();return Status="请检查 Nebula 地址";}
    string key=Json.Parse(File.ReadAllText(Path.Combine(Home,"auth.json"))).S("OPENAI_API_KEY");
    if(!Regex.IsMatch(key,@"\Ask-[a-zA-Z0-9_-]+\z")){Reset();return Status="未配置 API Key";}
    string id;using(var sha=SHA256.Create())id=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(key))).Replace("-","").Substring(0,20);
-   if(id!=KeyId){Reset();KeyId=id;force=true;}
-   return Refresh(key,force,File.Exists(AuthFile),candidate);
+   bool account=File.Exists(AuthFile);
+   if(id!=KeyId){OpenCache(Dir,id,account);force=true;}
+   if(cacheOnly)return Status=CachedLog?"缓存 · 正在连接":"正在连接";
+   var log=LogTime;var usage=UsageTime;var last=AccountTime;
+   var result=Refresh(key,force,account,candidate);
+   if(log!=LogTime || usage!=UsageTime || last!=AccountTime)SaveCache();
+   return result;
   }catch{Reset();return Status="请检查 Codex 配置";}
  }
  public string Refresh(string key,bool force,bool hasUser,string candidate){
   bool verify=candidate!=null;
-  if(hasUser!=AccountMode){BalanceNow=Allowance=Used=null;AccountTime=UsageTime=DateTime.MinValue;AccountStatus="";force=true;}
+  if(hasUser!=AccountMode){rejected=false;CachedBalance=false;BalanceNow=Allowance=Used=null;AccountTime=UsageTime=DateTime.MinValue;AccountStatus="";force=true;}
   AccountMode=hasUser;
+  bool waiting=AccountStatus.StartsWith("等待账单") && User<=0;
   if((!verify || User<=0) && Log.Due(DateTime.UtcNow,force)){
    try{Logs(Request("/api/log/token",key,0));Log.Success(DateTime.UtcNow,60);}
-   catch(Exception ex){Log.Fail(ex,DateTime.UtcNow);}
+   catch(Exception ex){Log.Fail(ex,DateTime.UtcNow);CachedLog=LogTime!=DateTime.MinValue;}
   }
   string result="";
-  if(verify || (hasUser && Account.Due(DateTime.UtcNow,force))){
+  if(verify || (hasUser && !rejected && Account.Due(DateTime.UtcNow,force || (waiting && User>0)))){
    result=CheckAccount(candidate);
    if(!verify || result=="" || (hasUser && !Account.Due(DateTime.UtcNow,true)))AccountStatus=result;
   }else if(hasUser && Account.Error!="" && AccountStatus==""){
@@ -156,11 +189,12 @@ class Api {
     Used=d.N("total_used")/Unit;UsageTime=DateTime.Now;Limited=object.Equals(d.Get("unlimited_quota"),false);
     Allowance=Limited && d.Get("total_available")!=null?(decimal?)(d.N("total_available")/Unit):null;
     BalanceNow=Balance(d);if(BalanceNow.HasValue)AccountTime=UsageTime;
-    Usage.Success(DateTime.UtcNow,120);
+    CachedBalance=false;Usage.Success(DateTime.UtcNow,120);
    }catch(Exception ex){Usage.Fail(ex,DateTime.UtcNow);}
   }
+  if((AccountMode?AccountStatus:Usage.Error)!="" && (BalanceNow.HasValue || Used.HasValue))CachedBalance=true;
   var message=AccountMode?AccountStatus:(Usage.Error==""?"":"用量："+Usage.Error);
-  if(message=="" && Log.Error!="")message="账单："+Log.Error;
+  if((message=="" || (User<=0 && AccountMode && message.StartsWith("等待账单"))) && Log.Error!="")message="账单："+Log.Error;
   Ok=message=="";Status=Ok?"已连接":message;
   return result;
  }
@@ -177,6 +211,9 @@ class Api {
    long id,n;
    if(!long.TryParse(Convert.ToString(d.Get("id"),CultureInfo.InvariantCulture),out id) || id!=User || !long.TryParse(Convert.ToString(d.Get("quota"),CultureInfo.InvariantCulture),out n))throw new InvalidDataException();
    quota=n/Unit;
+  }catch(RejectedToken){
+   if(candidate==null)rejected=true;
+   return "系统访问令牌无效";
   }catch(Exception ex){
    Account.Fail(ex,DateTime.UtcNow);
    return ex is InvalidDataException?"账户验证未通过，请检查令牌与账号":"账户："+Account.Error;
@@ -185,7 +222,7 @@ class Api {
    try{SaveToken(value);}catch{return "验证通过，但未能保存，请检查本地权限";}
    Used=Allowance=null;UsageTime=DateTime.MinValue;
   }
-  AccountMode=true;BalanceNow=quota;AccountTime=DateTime.Now;Account.Success(DateTime.UtcNow,30);return "";
+  rejected=false;CachedBalance=false;AccountMode=true;BalanceNow=quota;AccountTime=DateTime.Now;Account.Success(DateTime.UtcNow,30);return "";
  }
- void Reset(){Ok=false;AccountStatus="";Bills=new List<Bill>();Used=Today=BalanceNow=Allowance=null;User=0;KeyId="";UsageTime=AccountTime=LogTime=DateTime.MinValue;}
+ void Reset(){rejected=AccountMode=CachedLog=CachedBalance=false;cachePath=null;CacheError="";Oldest=0;Ok=false;AccountStatus="";Bills=new List<Bill>();Used=Today=BalanceNow=Allowance=null;User=0;KeyId="";UsageTime=AccountTime=LogTime=DateTime.MinValue;}
 }

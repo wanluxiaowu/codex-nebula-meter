@@ -1,10 +1,66 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 class Tests {
  static void Check(bool ok,string name){if(!ok)throw new Exception(name);Console.WriteLine("PASS " +name);}
+ static void Regression(){
+  var timed=new Channel();var start=DateTime.UtcNow;
+  timed.Fail(new System.Net.WebException("test",System.Net.WebExceptionStatus.Timeout),start);
+  Check(timed.Error.Contains("超时") && timed.Due(start.AddSeconds(10),false),"specific timeout and automatic first retry");
+  var sample=new Api();
+  var at=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+  Func<long,string> row=t=>"{\"type\":2,\"user_id\":5,\"model_name\":\"M\",\"created_at\":"+t+",\"quota\":500,\"prompt_tokens\":7}";
+  Action<Api,string> feed=(api,rows)=>api.Logs(Json.Parse("{\"data\":["+rows+"]}"));
+  feed(sample,row(at-2000));feed(sample,row(at));feed(sample,row(at));
+  Check(sample.Bills.Count==2,"retain history after rolling window without double billing");
+  feed(sample,row(at)+","+row(at));feed(sample,row(at));
+  Check(sample.Bills.Count==3,"do not silently turn ambiguous bills into a unique match");
+  var root=Path.Combine(Path.GetTempPath(),"nebula-test-"+Guid.NewGuid());
+  var old=Path.Combine(root,"regular");var package=Path.Combine(root,"package");var dest=Path.Combine(root,"shared");
+  try{
+   Directory.CreateDirectory(old);Directory.CreateDirectory(package);
+   File.WriteAllText(Path.Combine(package,"user.bin"),"encrypted fixture");
+   File.WriteAllText(Path.Combine(old,"settings.json"),"regular");
+   File.WriteAllText(Path.Combine(package,"settings.json"),"older");
+   File.SetLastWriteTimeUtc(Path.Combine(package,"settings.json"),start.AddDays(-1));
+   State.Migrate(dest,old,package);
+   Check(File.ReadAllText(Path.Combine(dest,"settings.json"))=="regular" && File.Exists(Path.Combine(dest,"user.bin")),"merge latest settings and protected authorization from separate roots");
+   File.Delete(Path.Combine(dest,"user.bin"));State.Migrate(dest,old,package);
+   Check(!File.Exists(Path.Combine(dest,"user.bin")),"do not restore cleared authorization");
+   var live=new Api();live.OpenCache(dest,"aa",false);feed(live,row(at));live.Used=1;live.UsageTime=DateTime.Now;live.SaveCache();
+   var reload=new Api();reload.OpenCache(dest,"aa",false);
+   Check(reload.Bills.Count==1 && reload.Used==1 && reload.User==0 && reload.CachedLog,"offline restart keeps historic rows but never trusts cached identity");
+   reload.OpenCache(dest,"bb",false);Check(reload.Bills.Count==0 && reload.Used==null,"cache isolated per key");
+   var broken=Directory.GetFiles(dest,"*.cache").Single();File.WriteAllText(broken,"broken");
+   reload.OpenCache(dest,"aa",false);Check(reload.Bills.Count==0 && reload.CacheError!="","corrupt cache ignored");
+  }finally{if(Directory.Exists(root))Directory.Delete(root,true);}
+  var recovery=new Api();feed(recovery,row(at));recovery.AccountMode=true;recovery.AccountTime=DateTime.Now;recovery.BalanceNow=19m;
+  recovery.ReadToken=()=>"synthetic-token-1234";
+  recovery.Request=(path,key,id)=>{throw new System.Net.WebException("synthetic",System.Net.WebExceptionStatus.Timeout);};
+  recovery.Refresh("demo",true,true,null);
+  Check(recovery.CachedLog && recovery.CachedBalance && recovery.BalanceNow==19 && recovery.Bills.Count==1,"network outage retains data and marks both channels stale");
+  recovery.Request=(path,key,id)=>path=="/api/log/token"?Json.Parse("{\"data\":["+row(at)+"]}"):Json.Parse(@"{""data"":{""id"":5,""quota"":500000}}");
+  recovery.Refresh("demo",true,true,null);
+  Check(recovery.Ok && !recovery.CachedLog && !recovery.CachedBalance && recovery.BalanceNow==1 && recovery.Bills.Count==1,"reconnect replaces old balance without duplicating bills");
+  Check(Channel.Explain(new HttpFailure(503,null)).Contains("服务异常") && Channel.Explain(new HttpFailure(429,null)).Contains("受限"),"separate service failure from throttling");
+  var rejected=new Api();int attempts=0;int logs=0;
+  rejected.ReadToken=()=>"synthetic-token-1234";rejected.SaveToken=x=>{};
+  rejected.Request=(path,key,id)=>{
+   if(path=="/api/log/token"){logs++;return Json.Parse("{\"data\":["+row(at)+"]}");}
+   attempts++;
+   if(key=="replacement-token")return Json.Parse(@"{""data"":{""id"":5,""quota"":500000}}");
+   return Api.ValidateReply(path,Json.Parse(@"{""success"":false,""message"":""Access Token 无效""}"));
+  };
+  rejected.Refresh("demo",true,true,null);rejected.Refresh("demo",true,true,null);
+  Check(attempts==1 && logs==2 && rejected.AccountStatus.Contains("令牌无效"),"stop resending invalid stored account token; keep billing active");
+  Check(rejected.Refresh("demo",false,true,"replacement-token")=="" && rejected.BalanceNow==1 && rejected.Ok,"replacement can be verified while old authorization paused");
+  var failed=new Api();failed.Request=(path,key,id)=>{throw new System.Net.WebException("test",System.Net.WebExceptionStatus.ConnectFailure);};
+  failed.Refresh("demo",true,false,null);
+  Check(failed.Status.Contains("连接失败") && !failed.Status.Contains("令牌"),"connection failure is not a credential failure");
+ }
  static void Main(){
+  Regression();
   Check(Api.ValidToken("abcdefghij-1234") && !Api.ValidToken("sk-abcdefghijklm") && !Api.ValidToken("abcdefghij 1234") && !Api.ValidToken("abcdefghij1234\n") && !Api.ValidToken("abcdefghij1234\u200b"),"reject malformed header values before transport");
   var now=new DateTime(2026,12,23,8,0,0,DateTimeKind.Utc);
   var gate=new Channel();gate.Fail(new HttpFailure(429,"1200"),now);

@@ -1,6 +1,6 @@
 {
   "name": "nebula-meter",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "在 Windows 的 Codex 窗口旁查看 APINebula 账户余额及所选对话的费用。",
   "author": { "name": "wanluxiaowu" },
   "skills": "./skills/",
